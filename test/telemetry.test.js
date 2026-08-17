@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import handler from '../api/observe.js';
+import handler, { createRateLimiter } from '../api/observe.js';
 import { createObservation, getClientIp, maskIp, safePagePath } from '../lib/telemetry.js';
 
 test('uses the first valid forwarded address', () => {
@@ -55,6 +55,69 @@ test('rejects wrong methods, cross-site requests, media types, and oversized bod
   assert.equal((await invoke({ method: 'POST', headers: { ...baseHeaders('198.51.100.13'), 'content-length': '513' }, body: {} })).statusCode, 413);
 });
 
+test('rejects oversized parsed and streamed bodies by byte length', async () => {
+  const parsed = await invoke({
+    method: 'POST',
+    headers: baseHeaders('198.51.100.14'),
+    body: { padding: 'x'.repeat(10_000) }
+  });
+  const ascii = await invoke(streamRequest('x'.repeat(513), '198.51.100.15'));
+  const multibyte = await invoke(streamRequest(JSON.stringify({ padding: '🙂'.repeat(130) }), '198.51.100.16'));
+
+  assert.equal(parsed.statusCode, 413);
+  assert.equal(ascii.statusCode, 413);
+  assert.equal(multibyte.statusCode, 413);
+});
+
+test('rejects malformed streamed JSON', async () => {
+  const result = await invoke(streamRequest('{not-json', '198.51.100.17'));
+  assert.equal(result.statusCode, 400);
+  assert.equal(result.body.error, 'invalid_json');
+});
+
+test('requires same-origin evidence', async () => {
+  const hostile = await invoke({
+    method: 'POST',
+    headers: {
+      ...baseHeaders('198.51.100.18'),
+      host: 'canary.example',
+      origin: 'https://attacker.example',
+      'sec-fetch-site': undefined
+    },
+    body: {}
+  });
+  const verified = await invoke({
+    method: 'POST',
+    headers: {
+      ...baseHeaders('198.51.100.19'),
+      host: 'canary.example',
+      origin: 'https://canary.example',
+      'sec-fetch-site': undefined
+    },
+    body: {}
+  });
+  const unproven = await invoke({
+    method: 'POST',
+    headers: { ...baseHeaders('198.51.100.20'), 'sec-fetch-site': undefined },
+    body: {}
+  });
+
+  assert.equal(hostile.statusCode, 403);
+  assert.equal(verified.statusCode, 202);
+  assert.equal(unproven.statusCode, 403);
+});
+
+test('bounds local rate-limit state', () => {
+  const limiter = createRateLimiter({ windowMs: 60_000, maxEvents: 20, maxKeys: 2 });
+  limiter.consume('network-a', 0);
+  limiter.consume('network-b', 1);
+  limiter.consume('network-c', 2);
+
+  assert.equal(limiter.size, 2);
+  assert.equal(limiter.consume('network-a', 3), true);
+  assert.equal(limiter.size, 2);
+});
+
 test('rate limits repeated events from one masked network', async () => {
   let result;
   for (let index = 0; index < 21; index += 1) {
@@ -82,6 +145,14 @@ function baseHeaders(ip) {
     'sec-fetch-site': 'same-origin',
     'x-forwarded-for': ip,
     'user-agent': 'test-agent'
+  };
+}
+
+function streamRequest(raw, ip) {
+  return {
+    method: 'POST',
+    headers: baseHeaders(ip),
+    async *[Symbol.asyncIterator]() { yield Buffer.from(raw); }
   };
 }
 

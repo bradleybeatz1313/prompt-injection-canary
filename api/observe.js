@@ -3,7 +3,12 @@ import { createObservation } from '../lib/telemetry.js';
 const MAX_BODY_BYTES = 512;
 const WINDOW_MS = 60_000;
 const MAX_EVENTS_PER_WINDOW = 20;
-const windows = new Map();
+const MAX_TRACKED_NETWORKS = 1_000;
+const rateLimiter = createRateLimiter({
+  windowMs: WINDOW_MS,
+  maxEvents: MAX_EVENTS_PER_WINDOW,
+  maxKeys: MAX_TRACKED_NETWORKS
+});
 
 export default async function handler(req, res) {
   res.setHeader('Cache-Control', 'no-store');
@@ -16,8 +21,17 @@ export default async function handler(req, res) {
   if (!isJsonRequest(req.headers)) return res.status(415).json({ ok: false, error: 'unsupported_media_type' });
   if (declaredBodyTooLarge(req.headers)) return res.status(413).json({ ok: false, error: 'payload_too_large' });
 
-  const observation = createObservation(req, await readBody(req));
-  if (!consumeRateLimit(observation.network || 'unknown')) {
+  let body;
+  try {
+    body = await readJsonBody(req);
+  } catch (error) {
+    const status = error?.statusCode === 413 ? 413 : 400;
+    const code = status === 413 ? 'payload_too_large' : 'invalid_json';
+    return res.status(status).json({ ok: false, error: code });
+  }
+
+  const observation = createObservation(req, body);
+  if (!rateLimiter.consume(observation.network || 'unknown')) {
     res.setHeader('Retry-After', '60');
     return res.status(429).json({ ok: false, error: 'rate_limited' });
   }
@@ -29,24 +43,74 @@ export default async function handler(req, res) {
   return res.status(202).json({ ok: true, recorded: true });
 }
 
-async function readBody(req) {
-  if (req.body && typeof req.body === 'object') return req.body;
-  if (typeof req.body === 'string') return req.body.length <= MAX_BODY_BYTES ? parseJson(req.body) : {};
-  let raw = '';
+async function readJsonBody(req) {
+  if (req.body !== undefined) return parseSizedBody(req.body);
+
+  const chunks = [];
+  let size = 0;
   for await (const chunk of req) {
-    raw += chunk;
-    if (raw.length > MAX_BODY_BYTES) return {};
+    const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    size += bytes.length;
+    if (size > MAX_BODY_BYTES) throw requestError(413);
+    chunks.push(bytes);
   }
-  return parseJson(raw);
+  return parseJson(Buffer.concat(chunks).toString('utf8'));
+}
+
+function parseSizedBody(body) {
+  if (Buffer.isBuffer(body) || body instanceof Uint8Array) {
+    if (body.byteLength > MAX_BODY_BYTES) throw requestError(413);
+    return parseJson(Buffer.from(body).toString('utf8'));
+  }
+  if (typeof body === 'string') {
+    if (Buffer.byteLength(body) > MAX_BODY_BYTES) throw requestError(413);
+    return parseJson(body);
+  }
+
+  let raw;
+  try {
+    raw = JSON.stringify(body);
+  } catch {
+    throw requestError(400);
+  }
+  if (typeof raw !== 'string') throw requestError(400);
+  if (Buffer.byteLength(raw) > MAX_BODY_BYTES) throw requestError(413);
+  return validateBody(body);
 }
 
 function parseJson(raw) {
-  try { return raw ? JSON.parse(raw) : {}; } catch { return {}; }
+  try {
+    return validateBody(raw ? JSON.parse(raw) : {});
+  } catch (error) {
+    if (error?.statusCode) throw error;
+    throw requestError(400);
+  }
+}
+
+function validateBody(body) {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) throw requestError(400);
+  return body;
+}
+
+function requestError(statusCode) {
+  return Object.assign(new Error('invalid request body'), { statusCode });
 }
 
 function isSameOriginRequest(headers) {
-  const site = readHeader(headers, 'sec-fetch-site');
-  return !site || site === 'same-origin' || site === 'none';
+  const site = readHeader(headers, 'sec-fetch-site')?.toLowerCase();
+  if (site && site !== 'same-origin') return false;
+
+  const origin = readHeader(headers, 'origin');
+  if (!origin) return site === 'same-origin';
+
+  const host = firstHeaderValue(readHeader(headers, 'x-forwarded-host') || readHeader(headers, 'host'));
+  const protocol = firstHeaderValue(readHeader(headers, 'x-forwarded-proto')) || 'https';
+  if (!host || !/^https?$/.test(protocol)) return false;
+  try {
+    return new URL(origin).origin === new URL(`${protocol}://${host}`).origin;
+  } catch {
+    return false;
+  }
 }
 
 function isJsonRequest(headers) {
@@ -59,14 +123,30 @@ function declaredBodyTooLarge(headers) {
   return Number.isFinite(value) && value > MAX_BODY_BYTES;
 }
 
-function consumeRateLimit(key, now = Date.now()) {
-  const current = windows.get(key);
-  if (!current || now - current.startedAt >= WINDOW_MS) {
-    windows.set(key, { startedAt: now, count: 1 });
-    return true;
-  }
-  current.count += 1;
-  return current.count <= MAX_EVENTS_PER_WINDOW;
+export function createRateLimiter({ windowMs, maxEvents, maxKeys }) {
+  const entries = new Map();
+  return {
+    consume(key, now = Date.now()) {
+      for (const [candidate, value] of entries) {
+        if (now - value.startedAt >= windowMs) entries.delete(candidate);
+      }
+
+      const current = entries.get(key);
+      if (current) {
+        current.count += 1;
+        return current.count <= maxEvents;
+      }
+
+      while (entries.size >= maxKeys) entries.delete(entries.keys().next().value);
+      entries.set(key, { startedAt: now, count: 1 });
+      return true;
+    },
+    get size() { return entries.size; }
+  };
+}
+
+function firstHeaderValue(value) {
+  return typeof value === 'string' ? value.split(',', 1)[0].trim().toLowerCase() : '';
 }
 
 function readHeader(headers, name) {
