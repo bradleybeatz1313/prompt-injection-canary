@@ -1,7 +1,13 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
   "cleanUrls": true,
-  "headers": [{
+  "headers": [
+  {
+    "source": "/",
+    "headers": [
+      { "key": "Content-Type", "value": "text/plain; charset=utf-8" }
+    ]
+  }, {
     "source": "/(.*)",
     "headers": [
       { "key": "X-Content-Type-Options", "value": "nosniff" },
